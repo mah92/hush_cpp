@@ -17,6 +17,7 @@
  */
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -24,6 +25,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include <libgen.h>
+#include <unistd.h>
 
 #include <onnxruntime_cxx_api.h>
 
@@ -33,20 +37,51 @@
 #include "wav_io.h"
 #include "feature_extract.h"
 
+// Resolve ONNX directory relative to the executable's location.
+// Falls back to cwd-relative "onnx" if /proc/self/exe is unavailable.
+static std::string resolve_onnx_dir() {
+    char exe_path[PATH_MAX];
+    ssize_t len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
+    if (len != -1) {
+        exe_path[len] = '\0';
+        std::string exe_dir = dirname(exe_path);
+        std::string onnx_dir = exe_dir + "/onnx";
+        // Verify the directory exists
+        if (access((onnx_dir + "/enc.onnx").c_str(), F_OK) == 0)
+            return onnx_dir;
+    }
+    return "onnx";  // fallback
+}
+
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
 
 int main(int argc, char** argv) {
-    if (argc < 3) {
-        std::fprintf(stderr, "Usage: %s <input.wav> <output.wav>\n", argv[0]);
+    bool quiet = false;
+    int arg_idx = 1;
+
+    // Parse flags
+    for (; arg_idx < argc; ++arg_idx) {
+        std::string a = argv[arg_idx];
+        if (a == "--quiet" || a == "-q") {
+            quiet = true;
+        } else if (a[0] != '-') {
+            break;  // positional args start
+        }
+    }
+
+#define LOG(fmt, ...) do { if (!quiet) std::fprintf(stderr, fmt, ##__VA_ARGS__); } while(0)
+
+    if (argc - arg_idx < 2) {
+        LOG( "Usage: %s [--quiet] <input.wav> <output.wav>\n", argv[0]);
         return 1;
     }
-    const std::string in_path  = argv[1];
-    const std::string out_path = argv[2];
+    const std::string in_path  = argv[arg_idx];
+    const std::string out_path = argv[arg_idx + 1];
 
-    // ONNX model paths (relative to executable or cwd)
-    const std::string onnx_dir = "onnx";
+    // ONNX model paths
+    const std::string onnx_dir = resolve_onnx_dir();
     const std::string enc_path  = onnx_dir + "/enc.onnx";
     const std::string erb_path  = onnx_dir + "/erb_dec.onnx";
     const std::string df_path   = onnx_dir + "/df_dec.onnx";
@@ -55,11 +90,11 @@ int main(int argc, char** argv) {
         // -------------------------------------------------------------------
         // 1. Load audio
         // -------------------------------------------------------------------
-        std::fprintf(stderr, "[1/5] Loading audio...\n");
+        LOG("[1/5] Loading audio...\n");
         WavData wav = wav_load(in_path);
         if (wav.sample_rate != SR)
             throw std::runtime_error("input must be 16 kHz");
-        std::fprintf(stderr, "  Audio loaded: %.2fs, %u Hz, %zu samples\n",
+        LOG( "  Audio loaded: %.2fs, %u Hz, %zu samples\n",
                      static_cast<double>(wav.samples.size()) / wav.sample_rate,
                      wav.sample_rate, wav.samples.size());
 
@@ -90,7 +125,7 @@ int main(int argc, char** argv) {
         // -------------------------------------------------------------------
         // 2. Feature extraction using knf::Stft with libdf window
         // -------------------------------------------------------------------
-        std::fprintf(stderr, "\n[2/5] Computing features...\n");
+        LOG( "\n[2/5] Computing features...\n");
 
         std::vector<float> libdf_window_vec(LIBDF_WINDOW, LIBDF_WINDOW + FFT_SIZE);
         knf::StftConfig stft_config;
@@ -118,7 +153,7 @@ int main(int argc, char** argv) {
         }
 
         int T = stft_result.num_frames;
-        std::fprintf(stderr, "  STFT: T=%d, F=%d\n", T, N_FREQS);
+        LOG( "  STFT: T=%d, F=%d\n", T, N_FREQS);
 
         // ERB widths
         auto widths = compute_erb_widths(SR, FFT_SIZE, NB_ERB, MIN_NB_ERB_FREQS);
@@ -137,12 +172,12 @@ int main(int argc, char** argv) {
                           T, N_FREQS, NB_DF, alpha,
                           spec_df_re.data(), spec_df_im.data());
 
-        std::fprintf(stderr, "  Features extracted\n");
+        LOG( "  Features extracted\n");
 
         // -------------------------------------------------------------------
         // 3. Load ONNX models
         // -------------------------------------------------------------------
-        std::fprintf(stderr, "\n[3/5] Loading ONNX models...\n");
+        LOG( "\n[3/5] Loading ONNX models...\n");
 
         Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "hush");
         Ort::SessionOptions session_options;
@@ -156,12 +191,12 @@ int main(int argc, char** argv) {
         Ort::MemoryInfo mem_info = Ort::MemoryInfo::CreateCpu(
             OrtArenaAllocator, OrtMemTypeDefault);
 
-        std::fprintf(stderr, "  3 ONNX models loaded\n");
+        LOG( "  3 ONNX models loaded\n");
 
         // -------------------------------------------------------------------
         // 4. Run inference
         // -------------------------------------------------------------------
-        std::fprintf(stderr, "\n[4/5] Running inference...\n");
+        LOG( "\n[4/5] Running inference...\n");
 
         // Encoder inputs: feat_erb [1,1,T,32], feat_spec [1,2,T,64]
         std::vector<int64_t> erb_shape = {1, 1, T, NB_ERB};
@@ -193,7 +228,7 @@ int main(int argc, char** argv) {
             enc_input_names, enc_inputs.data(), 2,
             enc_output_names, 7);
 
-        std::fprintf(stderr, "  Encoder done\n");
+        LOG( "  Encoder done\n");
 
         // Copy emb and c0 for DF decoder (Ort::Value is move-only)
         auto emb_shape = enc_out[4].GetTensorTypeAndShapeInfo().GetShape();
@@ -222,7 +257,7 @@ int main(int argc, char** argv) {
             erb_output_names, 1);
 
         float* m_data = erb_out[0].GetTensorMutableData<float>();
-        std::fprintf(stderr, "  ERB decoder done\n");
+        LOG( "  ERB decoder done\n");
 
         // Run DF decoder
         Ort::Value emb_tensor_df = Ort::Value::CreateTensor<float>(
@@ -244,12 +279,12 @@ int main(int argc, char** argv) {
             df_output_names, 1);
 
         float* coefs_data = df_out[0].GetTensorMutableData<float>();
-        std::fprintf(stderr, "  DF decoder done\n");
+        LOG( "  DF decoder done\n");
 
         // -------------------------------------------------------------------
         // 5. Apply masks and synthesize
         // -------------------------------------------------------------------
-        std::fprintf(stderr, "\n[5/5] Applying masks and synthesizing...\n");
+        LOG( "\n[5/5] Applying masks and synthesizing...\n");
 
         // --- Build ERB inverse filterbank ---
         std::vector<float> fb_inv(NB_ERB * N_FREQS, 0.0f);
@@ -376,7 +411,7 @@ int main(int argc, char** argv) {
         }
 
         wav_write_mono_i16(out_path, out_i16, SR);
-        std::fprintf(stderr, "  Output saved to: %s\n", out_path.c_str());
+        LOG( "  Output saved to: %s\n", out_path.c_str());
 
         // Stats
         float max_val = 0.0f, min_val = 0.0f, mean_val = 0.0f;
@@ -389,13 +424,13 @@ int main(int argc, char** argv) {
         float sq_sum = 0.0f;
         for (auto s : enhanced) sq_sum += s * s;
         float rms = std::sqrt(sq_sum / enhanced.size());
-        std::fprintf(stderr, "  Stats: max=%.4f, min=%.4f, mean=%.6f, rms=%.4f\n",
+        LOG( "  Stats: max=%.4f, min=%.4f, mean=%.6f, rms=%.4f\n",
                      max_val, min_val, mean_val, rms);
 
-        std::fprintf(stderr, "\nDone! Enhanced audio saved to '%s'\n", out_path.c_str());
+        LOG( "\nDone! Enhanced audio saved to '%s'\n", out_path.c_str());
 
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "Error: %s\n", e.what());
+        LOG( "Error: %s\n", e.what());
         return 1;
     }
     return 0;
